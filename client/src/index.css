@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    min-height: 100%;
+    background-color: #050508;
+    overscroll-behavior-y: contain;
+    overflow-x: hidden;
+  }
+}
