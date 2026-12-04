@@ -52,3 +52,4 @@ npm run dev
 - **Database:** Supabase Free Tier (PostgreSQL)
 - **Backend (`/server`):** Render / Railway / Koyeb Free Web Service (single Node.js process keeps `activeRooms` in RAM without Redis)
 - **Frontend (`/client`):** Vercel or Netlify Free Tier (`_redirects` and `vercel.json` included for `/admin` and `/join` SPA routes)
+"# pulsequiz-live" 
