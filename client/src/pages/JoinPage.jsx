@@ -14,7 +14,8 @@ import {
   UserCheck,
   Flame,
 } from 'lucide-react';
-import { apiRequest, createSocket } from '../lib/api';
+import { apiRequest } from '../lib/api';
+import { supabase } from '../lib/supabaseClient';
 import { LeaderboardList } from '../components/LeaderboardList';
 
 const PHONE_REGEX = /^[6-9]\d{9}$/;
@@ -62,8 +63,14 @@ export function JoinPage() {
   const [top5, setTop5] = useState([]);
   const [finalResult, setFinalResult] = useState(null);
 
-  const socketRef = useRef(null);
+  const studentRef = useRef(null);
+  const channelRef = useRef(null);
   const tapLockRef = useRef(false);
+  const pendingResultRef = useRef(null);
+
+  useEffect(() => {
+    studentRef.current = student;
+  }, [student]);
 
   // Resolve batch info from URL ?batch=... or ?code=...
   useEffect(() => {
@@ -108,11 +115,9 @@ export function JoinPage() {
       }
 
       setStudent(res.student);
+      studentRef.current = res.student;
       if (res.batch) setBatch(res.batch);
-      if (typeof res.connectedCount === 'number') {
-        setConnectedCount(res.connectedCount);
-      }
-      setGameStatus(res.status || 'lobby');
+      setGameStatus(res.status === 'reveal' ? 'leaderboard' : res.status || 'lobby');
 
       if (res.status === 'question' && res.question) {
         setQuestion(res.question);
@@ -124,7 +129,10 @@ export function JoinPage() {
           res.selectedIndex !== undefined ? res.selectedIndex : null
         );
         setRoundResult(null);
-      } else if (res.status === 'leaderboard' && res.leaderboardData) {
+      } else if (
+        (res.status === 'leaderboard' || res.status === 'reveal') &&
+        res.leaderboardData
+      ) {
         setTop5(res.leaderboardData.top5 || []);
         setRoundResult(res.roundResult || null);
         tapLockRef.current = false;
@@ -143,82 +151,152 @@ export function JoinPage() {
     [batchId]
   );
 
-  // Socket.io connection + Mobile Sleep / Visibility Recovery
+  // Supabase Realtime Connection + Mobile Sleep / Visibility Recovery
   useEffect(() => {
     if (!batchId || !sessionToken) return;
+    let disposed = false;
 
-    const socket = createSocket();
-    socketRef.current = socket;
-
-    const performSync = () => {
-      if (!socket.connected) {
-        socket.connect();
-        return;
+    const performSync = async () => {
+      try {
+        const res = await apiRequest(`/api/batches/${batchId}/student-sync`, {
+          method: 'POST',
+          body: { sessionToken },
+        });
+        if (!disposed) {
+          applySyncState(res);
+          if (channelRef.current && res?.student) {
+            channelRef.current
+              .track({
+                id: res.student.id,
+                name: res.student.name,
+                college_id: res.student.college_id,
+              })
+              .catch(() => {});
+          }
+        }
+        return res;
+      } catch (err) {
+        if (err.status === 404) {
+          localStorage.removeItem(getSessionKey(batchId));
+          setSessionToken('');
+          setStudent(null);
+        }
+        return null;
       }
-      socket.emit('student_sync', { batchId, sessionToken }, applySyncState);
     };
 
-    socket.on('connect', () => {
-      setIsConnected(true);
-      socket.emit('student_sync', { batchId, sessionToken }, applySyncState);
-    });
+    performSync();
 
-    socket.on('disconnect', () => {
-      setIsConnected(false);
-    });
+    if (!supabase) return;
 
-    socket.on('connected_count', ({ count }) => {
-      setConnectedCount(count);
+    const channel = supabase.channel(`quiz:${batchId}`, {
+      config: { presence: { key: sessionToken } },
     });
+    channelRef.current = channel;
 
-    socket.on('question_started', (q) => {
-      tapLockRef.current = false;
-      setAnswerLocked(false);
-      setSelectedIndex(null);
-      setRoundResult(null);
-      setQuestion(q);
-      setRemainingSeconds(q.timeLimit);
-      setGameStatus('question');
-    });
+    channel
+      .on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState();
+        setConnectedCount(Object.keys(state).length);
+      })
+      .on('broadcast', { event: 'question_started' }, ({ payload }) => {
+        tapLockRef.current = false;
+        pendingResultRef.current = null;
+        setAnswerLocked(false);
+        setSelectedIndex(null);
+        setRoundResult(null);
+        setQuestion(payload);
+        setRemainingSeconds(payload.timeLimit);
+        setGameStatus('question');
+      })
+      .on('broadcast', { event: 'question_ended' }, ({ payload }) => {
+        setGameStatus('leaderboard');
+        setTop5(payload.top5 || []);
+        setRemainingSeconds(0);
 
-    socket.on('question_ended', (data) => {
-      setGameStatus('leaderboard');
-      setTop5(data.top5 || []);
-      setRemainingSeconds(0);
-    });
+        const pending = pendingResultRef.current;
+        const currentScore =
+          pending && pending.questionId === payload.questionId
+            ? pending.totalScore
+            : studentRef.current?.total_score ?? 0;
 
-    socket.on('student_round_result', (res) => {
-      setRoundResult(res);
-      setStudent((prev) =>
-        prev ? { ...prev, total_score: res.totalScore } : prev
-      );
-    });
-
-    socket.on('student_final_result', (res) => {
-      setFinalResult(res);
-      setGameStatus('ended');
-      setStudent((prev) =>
-        prev ? { ...prev, total_score: res.totalScore } : prev
-      );
-    });
-
-    socket.on('returned_to_lobby', () => {
-      setGameStatus('lobby');
-      setQuestion(null);
-      setRoundResult(null);
-      setFinalResult(null);
-      tapLockRef.current = false;
-      setAnswerLocked(false);
-      setSelectedIndex(null);
-    });
-
-    socket.on('batch_deleted', () => {
-      localStorage.removeItem(getSessionKey(batchId));
-      setSessionToken('');
-      setStudent(null);
-      setBatch(null);
-      setBatchError('This quiz session was closed by the host.');
-    });
+        if (pending && pending.questionId === payload.questionId) {
+          setStudent((prev) =>
+            prev ? { ...prev, total_score: pending.totalScore } : prev
+          );
+          setRoundResult({
+            questionId: payload.questionId,
+            correctIndex: payload.correctIndex,
+            answered: true,
+            selectedIndex: pending.selectedIndex,
+            isCorrect: pending.isCorrect,
+            pointsEarned: pending.pointsEarned,
+            totalScore: pending.totalScore,
+          });
+        } else {
+          setRoundResult({
+            questionId: payload.questionId,
+            correctIndex: payload.correctIndex,
+            answered: false,
+            selectedIndex: null,
+            isCorrect: false,
+            pointsEarned: 0,
+            totalScore: currentScore,
+          });
+        }
+      })
+      .on('broadcast', { event: 'quiz_ended' }, ({ payload }) => {
+        const meId = studentRef.current?.id;
+        const myRankEntry = payload.ranks?.find((r) => r.id === meId);
+        const totalScore =
+          myRankEntry?.total_score ?? studentRef.current?.total_score ?? 0;
+        setStudent((prev) => (prev ? { ...prev, total_score: totalScore } : prev));
+        setFinalResult({
+          rank: myRankEntry?.rank ?? null,
+          totalPlayers: payload.totalPlayers ?? 0,
+          totalScore,
+          name: studentRef.current?.name || '',
+          podium: payload.podium || [],
+        });
+        setGameStatus('ended');
+      })
+      .on('broadcast', { event: 'returned_to_lobby' }, () => {
+        setGameStatus('lobby');
+        setQuestion(null);
+        setRoundResult(null);
+        setFinalResult(null);
+        tapLockRef.current = false;
+        pendingResultRef.current = null;
+        setAnswerLocked(false);
+        setSelectedIndex(null);
+      })
+      .on('broadcast', { event: 'batch_deleted' }, () => {
+        localStorage.removeItem(getSessionKey(batchId));
+        setSessionToken('');
+        setStudent(null);
+        setBatch(null);
+        setBatchError('This quiz session was closed by the host.');
+      })
+      .subscribe((subStatus) => {
+        if (subStatus === 'SUBSCRIBED') {
+          setIsConnected(true);
+          if (studentRef.current) {
+            channel
+              .track({
+                id: studentRef.current.id,
+                name: studentRef.current.name,
+                college_id: studentRef.current.college_id,
+              })
+              .catch(() => {});
+          }
+        } else if (
+          subStatus === 'CLOSED' ||
+          subStatus === 'CHANNEL_ERROR' ||
+          subStatus === 'TIMED_OUT'
+        ) {
+          setIsConnected(false);
+        }
+      });
 
     const handleVisibilityOrWake = () => {
       if (document.visibilityState === 'visible') {
@@ -232,13 +310,13 @@ export function JoinPage() {
     window.addEventListener('focus', handleVisibilityOrWake);
     window.addEventListener('online', handleOnline);
 
-    socket.connect();
-
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', handleVisibilityOrWake);
       window.removeEventListener('focus', handleVisibilityOrWake);
       window.removeEventListener('online', handleOnline);
-      socket.disconnect();
+      channelRef.current = null;
+      supabase.removeChannel(channel);
     };
   }, [batchId, sessionToken, applySyncState]);
 
@@ -310,6 +388,7 @@ export function JoinPage() {
 
       localStorage.setItem(getSessionKey(batchId), res.student.session_token);
       setStudent(res.student);
+      studentRef.current = res.student;
       setSessionToken(res.student.session_token);
     } catch (err) {
       setFormError(err.message);
@@ -318,7 +397,7 @@ export function JoinPage() {
     }
   };
 
-  const handleOptionTap = (idx) => {
+  const handleOptionTap = async (idx) => {
     if (
       tapLockRef.current ||
       answerLocked ||
@@ -331,23 +410,30 @@ export function JoinPage() {
     setAnswerLocked(true);
     setSelectedIndex(idx);
 
-    socketRef.current?.emit(
-      'submit_answer',
-      {
-        batchId,
-        sessionToken,
-        questionId: question.questionId,
-        selectedIndex: idx,
-      },
-      (ack) => {
-        if (ack && !ack.accepted && !ack.duplicate) {
-          console.warn('Answer rejected:', ack.error);
-        }
+    try {
+      const ack = await apiRequest(`/api/batches/${batchId}/submit-answer`, {
+        method: 'POST',
+        body: {
+          sessionToken,
+          questionId: question.questionId,
+          selectedIndex: idx,
+        },
+      });
+      if (ack?.accepted) {
+        pendingResultRef.current = {
+          questionId: question.questionId,
+          selectedIndex: idx,
+          isCorrect: Boolean(ack.is_correct),
+          pointsEarned: ack.points_earned ?? 0,
+          totalScore: ack.total_score ?? studentRef.current?.total_score ?? 0,
+        };
       }
-    );
+    } catch (err) {
+      console.warn('Answer submit error:', err.message);
+    }
   };
 
-  // 1. Room Code Entry Screen (if no batch resolved yet)
+  // 1. Room Code Entry Screen
   if (!batch) {
     return (
       <div className="relative z-10 flex min-h-[100dvh] flex-col justify-between bg-transparent p-4">
@@ -401,7 +487,7 @@ export function JoinPage() {
     );
   }
 
-  // 2. Lead Capture Registration Form (when no saved sessionToken)
+  // 2. Lead Capture Registration Form
   if (!sessionToken) {
     return (
       <div className="relative z-10 flex min-h-[100dvh] flex-col justify-between bg-transparent p-4">
@@ -506,10 +592,9 @@ export function JoinPage() {
     ? Math.min(100, Math.max(0, (remainingSeconds / question.timeLimit) * 100))
     : 0;
 
-  // 3. Live Student Arena (Mobile-First Locked Viewport)
+  // 3. Live Student Arena
   return (
     <div className="relative z-10 flex min-h-[100dvh] flex-col justify-between bg-transparent p-4 text-white">
-      {/* Persistent Mobile Status Header */}
       <header className="mx-auto flex w-full max-w-xl items-center justify-between gap-2 rounded-2xl border border-orange-500/30 bg-zinc-950/75 px-3.5 py-2.5 shadow-[0_0_25px_rgba(249,115,22,0.15)] backdrop-blur-md">
         <div className="min-w-0">
           <p className="truncate text-sm font-bold text-white">
@@ -552,7 +637,6 @@ export function JoinPage() {
       </header>
 
       <main className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center py-4">
-        {/* Lobby Waiting State */}
         {gameStatus === 'lobby' && (
           <div className="space-y-6 rounded-3xl border border-orange-500/30 bg-zinc-950/75 p-7 text-center shadow-[0_0_25px_rgba(249,115,22,0.15)] backdrop-blur-md">
             <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-3xl border border-orange-500/40 bg-orange-500/20 text-orange-300 shadow-[0_0_25px_rgba(249,115,22,0.3)]">
@@ -574,7 +658,6 @@ export function JoinPage() {
           </div>
         )}
 
-        {/* Active Question State (4 Tactile Tap-Friendly Cards) */}
         {gameStatus === 'question' && question && (
           <div className="flex flex-1 flex-col justify-between gap-4">
             <div className="space-y-3">
@@ -593,7 +676,6 @@ export function JoinPage() {
                 </span>
               </div>
 
-              {/* Animated Orange-to-Amber Countdown Bar */}
               <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-900/90 ring-1 ring-orange-500/25">
                 <div
                   className="h-full rounded-full bg-gradient-to-r from-orange-600 via-orange-500 to-amber-400 shadow-[0_0_15px_rgba(249,115,22,0.75)] transition-all duration-200"
@@ -650,7 +732,6 @@ export function JoinPage() {
           </div>
         )}
 
-        {/* Question Ended / Top 5 Leaderboard */}
         {gameStatus === 'leaderboard' && (
           <div className="space-y-4">
             {roundResult && (
@@ -700,7 +781,6 @@ export function JoinPage() {
           </div>
         )}
 
-        {/* Final Podium & Personal Rank */}
         {gameStatus === 'ended' && finalResult && (
           <div className="space-y-4">
             <div className="rounded-3xl border border-orange-500/40 bg-zinc-950/80 p-7 text-center shadow-[0_0_35px_rgba(249,115,22,0.25)] backdrop-blur-md">

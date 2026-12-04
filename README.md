@@ -1,55 +1,26 @@
 # PulseQuiz Live — Real-Time Multiplayer Quiz & Lead-Generation Platform
 
-A full-stack, zero-cost production-ready multiplayer quiz application (similar to Kahoot!) engineered for **200+ concurrent mobile players** using Node.js in-memory room state (`activeRooms`), Socket.io, React (Vite + Tailwind CSS), and Supabase PostgreSQL.
+A full-stack, zero-cost production-ready multiplayer quiz application (similar to Kahoot!) running **100% on Vercel (Frontend) + Supabase (PostgreSQL + Edge Functions + Realtime)**.
 
-## Project Structure
+## Architecture ($0 Free Tier)
 
-```
-.
-├── schema.sql              # Complete Supabase PostgreSQL schema + increment_score RPC
-├── server/                 # Express + Socket.io + @supabase/supabase-js backend
-│   ├── index.js
-│   ├── db.js
-│   ├── package.json
-│   └── .env.example
-└── client/                 # React (Vite) + Tailwind CSS + qrcode.react + xlsx frontend
-    ├── src/
-    ├── package.json
-    └── .env.example
-```
+- **Frontend (`/client`):** React (Vite) + Tailwind CSS + `lucide-react` + `qrcode` + `xlsx` + `@supabase/supabase-js` (deployed on **Vercel**).
+- **Backend (`supabase/functions/quiz-api`):** **Supabase Edge Function** handling Admin auth, batch/question CRUD, bulk CSV/Excel import, lead capture, and live quiz transitions (`push-question`, `reveal-answer`, `show-leaderboard`, `end-quiz`, `student-sync`, `submit-answer`).
+- **Database & Realtime (`schema.sql`):** **Supabase PostgreSQL** (`batches`, `students`, `questions`, `responses`, `batch_live_state`, `increment_score`, and atomic `submit_quiz_answer` RPC) + **Supabase Realtime** (Broadcast + Presence).
 
-## 1. Database Setup (Supabase Free Tier)
+## Deploying Frontend to Vercel
 
-1. Create a new Supabase project.
-2. Open the **SQL Editor**, paste the entire contents of [`schema.sql`](./schema.sql), and run it.
-3. Copy your Project URL and `service_role` key into `server/.env`:
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-
-## 2. Local Development
-
-### Server
-```bash
-cd server
-cp .env.example .env
-npm install
-npm run dev
-```
-
-### Client
-```bash
-cd client
-cp .env.example .env
-npm install
-npm run dev
-```
-
-- **Admin Dashboard:** `http://localhost:5173/admin` (default PIN in `.env.example`: `admin123`)
-- **Student Join:** `http://localhost:5173/join`
-
-## 3. $0 Free-Tier Deployment
-
-- **Database:** Supabase Free Tier (PostgreSQL)
-- **Backend (`/server`):** Render / Railway / Koyeb Free Web Service (single Node.js process keeps `activeRooms` in RAM without Redis)
-- **Frontend (`/client`):** Vercel or Netlify Free Tier (`_redirects` and `vercel.json` included for `/admin` and `/join` SPA routes)
-"# pulsequiz-live" 
+1. Log in to Vercel CLI once:
+   ```powershell
+   vercel login
+   ```
+2. Deploy `/client` and configure these Environment Variables in Vercel Project Settings:
+   - `VITE_API_URL` = `https://<your-project-ref>.supabase.co/functions/v1/quiz-api`
+   - `VITE_SUPABASE_URL` = `https://<your-project-ref>.supabase.co`
+   - `VITE_SUPABASE_ANON_KEY` = `<your-supabase-anon-key>`
+   - `VITE_ADMIN_PASSWORD` = `admin123` *(must match your `ADMIN_PASSWORD` Supabase secret)*
+3. Run production deploy:
+   ```powershell
+   cd client
+   vercel --prod
+   ```

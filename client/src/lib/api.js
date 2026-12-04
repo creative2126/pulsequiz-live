@@ -1,23 +1,10 @@
-import { io } from 'socket.io-client';
+import { SUPABASE_ANON_KEY, SUPABASE_URL } from './supabaseClient';
+
+const DEFAULT_API_URL = `${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/quiz-api`;
 
 export const API_URL = (
-  import.meta.env.VITE_API_URL || 'http://localhost:3001'
+  import.meta.env.VITE_API_URL || DEFAULT_API_URL
 ).replace(/\/+$/, '');
-
-export const SOCKET_URL = (
-  import.meta.env.VITE_SOCKET_URL || API_URL
-).replace(/\/+$/, '');
-
-export function createSocket() {
-  return io(SOCKET_URL, {
-    autoConnect: false,
-    transports: ['websocket', 'polling'],
-    reconnection: true,
-    reconnectionAttempts: Infinity,
-    reconnectionDelay: 500,
-    reconnectionDelayMax: 4000,
-  });
-}
 
 export async function apiRequest(
   path,
@@ -25,6 +12,10 @@ export async function apiRequest(
 ) {
   const url = `${API_URL}${path}`;
   const headers = { 'Content-Type': 'application/json' };
+  if (SUPABASE_ANON_KEY) {
+    headers.apikey = SUPABASE_ANON_KEY;
+    headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+  }
   if (adminPassword !== undefined) {
     headers['x-admin-password'] = adminPassword;
   }
@@ -41,7 +32,7 @@ export async function apiRequest(
   } catch (networkErr) {
     console.error(`[API Network Error] ${method} ${url}:`, networkErr);
     throw new Error(
-      `Cannot reach backend server at ${API_URL}. (${networkErr.message || 'Network error'})`
+      `Cannot reach backend API at ${API_URL}. (${networkErr.message || 'Network error'})`
     );
   }
 

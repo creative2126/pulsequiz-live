@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   Users,
@@ -12,7 +12,8 @@ import {
   Sparkles,
   CheckCircle2,
 } from 'lucide-react';
-import { createSocket } from '../lib/api';
+import { apiRequest } from '../lib/api';
+import { supabase } from '../lib/supabaseClient';
 import { LeaderboardList } from './LeaderboardList';
 
 const OPTION_COLORS = [
@@ -24,20 +25,27 @@ const OPTION_COLORS = [
 const OPTION_LABELS = ['A', 'B', 'C', 'D'];
 
 export function ProjectorStage({ batch, adminPassword }) {
-  const socketRef = useRef(null);
   const [connectedCount, setConnectedCount] = useState(0);
   const [status, setStatus] = useState('lobby'); // 'lobby' | 'question' | 'leaderboard' | 'ended'
   const [questions, setQuestions] = useState([]);
   const [currentQuestion, setCurrentQuestion] = useState(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(-1);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
-  const [answerCounts, setAnswerCounts] = useState({ 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
+  const [answerCounts, setAnswerCounts] = useState({
+    0: 0,
+    1: 0,
+    2: 0,
+    3: 0,
+    total: 0,
+  });
   const [correctIndex, setCorrectIndex] = useState(null);
   const [top5, setTop5] = useState([]);
   const [finalData, setFinalData] = useState({ podium: [], leaderboard: [] });
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
+
+  const autoEndedRef = useRef(false);
 
   const joinUrl = useMemo(() => {
     const origin = window.location.origin;
@@ -57,145 +65,166 @@ export function ProjectorStage({ batch, adminPassword }) {
       .then((url) => {
         if (!cancelled) setQrDataUrl(url);
       })
-      .catch((err) => {
-        console.error('QR generation failed:', err);
-      });
+      .catch((err) => console.error('QR generation failed:', err));
     return () => {
       cancelled = true;
     };
   }, [joinUrl]);
 
-  useEffect(() => {
-    const socket = createSocket();
-    socketRef.current = socket;
-
-    const syncAdminRoom = () => {
-      socket.emit(
-        'admin_join_batch',
-        { batchId: batch.id, adminPassword },
-        (res) => {
-          if (!res?.ok) {
-            setError(res?.error || 'Failed to join live room.');
-            return;
-          }
-          setError('');
-          setStatus(res.status);
-          setQuestions(res.questions || []);
-          setCurrentQuestionIndex(res.currentQuestionIndex ?? -1);
-          setCurrentQuestion(res.currentQuestion || null);
-          setCorrectIndex(res.currentQuestion?.correctIndex ?? null);
-          setAnswerCounts(res.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
-          setConnectedCount(res.connectedCount || 0);
-          setTop5(res.top5 || []);
-          if (res.finalLeaderboard?.length) {
-            setFinalData({
-              podium: res.finalLeaderboard.slice(0, 3),
-              leaderboard: res.finalLeaderboard,
-            });
-          }
-        }
-      );
-    };
-
-    socket.on('connect', syncAdminRoom);
-    socket.on('connected_count', ({ count }) => setConnectedCount(count));
-    socket.on('answer_stats', ({ answeredCounts, connectedCount: cc }) => {
-      setAnswerCounts(answeredCounts);
-      if (typeof cc === 'number') setConnectedCount(cc);
-    });
-
-    socket.on('admin_question_started', (q) => {
+  const loadState = useCallback(async () => {
+    try {
+      const res = await apiRequest(`/api/batches/${batch.id}/admin-state`, {
+        method: 'POST',
+        adminPassword,
+      });
       setError('');
+      setStatus(res.status === 'reveal' ? 'leaderboard' : res.status || 'lobby');
+      setQuestions(res.questions || []);
+      setCurrentQuestionIndex(res.currentQuestionIndex ?? -1);
+      setCurrentQuestion(res.currentQuestion || null);
+      setCorrectIndex(res.currentQuestion?.correctIndex ?? null);
+      setAnswerCounts(
+        res.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+      );
+      setTop5(res.top5 || []);
+      if (res.finalLeaderboard?.length) {
+        setFinalData({
+          podium: res.finalLeaderboard.slice(0, 3),
+          leaderboard: res.finalLeaderboard,
+        });
+      }
+    } catch (err) {
+      setError(err.message);
+    }
+  }, [batch.id, adminPassword]);
+
+  useEffect(() => {
+    loadState();
+    if (!supabase) return;
+
+    const channel = supabase.channel(`quiz:${batch.id}`);
+
+    channel
+      .on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState();
+        setConnectedCount(Object.keys(state).length);
+      })
+      .on('broadcast', { event: 'answer_progress' }, ({ payload }) => {
+        if (payload?.answerCounts) {
+          setAnswerCounts(payload.answerCounts);
+        }
+      })
+      .on('broadcast', { event: 'question_revealed' }, ({ payload }) => {
+        setStatus('leaderboard');
+        setCorrectIndex(payload.correctIndex);
+        setAnswerCounts(
+          payload.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+        );
+        setTop5(payload.top5 || []);
+        setRemainingSeconds(0);
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [batch.id, loadState]);
+
+  const handleShowLeaderboard = useCallback(async () => {
+    try {
+      const res = await apiRequest(
+        `/api/batches/${batch.id}/show-leaderboard`,
+        { method: 'POST', adminPassword }
+      );
+      setStatus('leaderboard');
+      setCorrectIndex(res.correctIndex ?? null);
+      setAnswerCounts(
+        res.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+      );
+      setTop5(res.top5 || []);
+      setRemainingSeconds(0);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, [batch.id, adminPassword]);
+
+  useEffect(() => {
+    if (status !== 'question' || !currentQuestion) return;
+    autoEndedRef.current = false;
+
+    const updateTimer = () => {
+      const elapsed = (Date.now() - currentQuestion.questionStartTime) / 1000;
+      const left = Math.max(0, Math.ceil(currentQuestion.timeLimit - elapsed));
+      setRemainingSeconds(left);
+      if (left <= 0 && !autoEndedRef.current) {
+        autoEndedRef.current = true;
+        handleShowLeaderboard();
+      }
+    };
+    updateTimer();
+    const interval = setInterval(updateTimer, 200);
+    return () => clearInterval(interval);
+  }, [status, currentQuestion, handleShowLeaderboard]);
+
+  const handlePushNextQuestion = async () => {
+    setError('');
+    try {
+      const res = await apiRequest(`/api/batches/${batch.id}/push-question`, {
+        method: 'POST',
+        adminPassword,
+      });
+      if (res.ended) {
+        setStatus('ended');
+        setFinalData({
+          podium: res.podium || [],
+          leaderboard: res.leaderboard || [],
+        });
+        return;
+      }
+      const q = res.question;
       setStatus('question');
       setCurrentQuestion(q);
       setCurrentQuestionIndex(q.questionIndex);
       setCorrectIndex(q.correctIndex);
       setAnswerCounts(q.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
       setRemainingSeconds(q.timeLimit);
-    });
+    } catch (err) {
+      setError(err.message);
+    }
+  };
 
-    socket.on('question_ended', (data) => {
-      setStatus('leaderboard');
-      setCorrectIndex(data.correctIndex);
-      setAnswerCounts(data.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
-      setTop5(data.top5 || []);
-      setRemainingSeconds(0);
-    });
-
-    socket.on('quiz_ended', ({ podium, leaderboard }) => {
+  const handleEndQuiz = async () => {
+    try {
+      const res = await apiRequest(`/api/batches/${batch.id}/end-quiz`, {
+        method: 'POST',
+        adminPassword,
+      });
       setStatus('ended');
-      setFinalData({ podium: podium || [], leaderboard: leaderboard || [] });
+      setFinalData({
+        podium: res.podium || [],
+        leaderboard: res.leaderboard || [],
+      });
       setRemainingSeconds(0);
-    });
+    } catch (err) {
+      setError(err.message);
+    }
+  };
 
-    socket.on('returned_to_lobby', () => {
+  const handleResetLobby = async () => {
+    try {
+      await apiRequest(`/api/batches/${batch.id}/reset-lobby`, {
+        method: 'POST',
+        adminPassword,
+      });
       setStatus('lobby');
       setCurrentQuestion(null);
       setCurrentQuestionIndex(-1);
       setCorrectIndex(null);
       setRemainingSeconds(0);
       setAnswerCounts({ 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
-    });
-
-    socket.connect();
-
-    return () => {
-      socket.disconnect();
-    };
-  }, [batch.id, adminPassword]);
-
-  // Accurate client countdown synced to server questionStartTime
-  useEffect(() => {
-    if (status !== 'question' || !currentQuestion) return;
-    const updateTimer = () => {
-      const elapsed = (Date.now() - currentQuestion.questionStartTime) / 1000;
-      const left = Math.max(0, Math.ceil(currentQuestion.timeLimit - elapsed));
-      setRemainingSeconds(left);
-    };
-    updateTimer();
-    const interval = setInterval(updateTimer, 200);
-    return () => clearInterval(interval);
-  }, [status, currentQuestion]);
-
-  const handlePushNextQuestion = () => {
-    setError('');
-    socketRef.current?.emit(
-      'admin_push_question',
-      { batchId: batch.id, adminPassword },
-      (res) => {
-        if (!res?.ok) setError(res?.error || 'Could not push question.');
-      }
-    );
-  };
-
-  const handleShowLeaderboard = () => {
-    socketRef.current?.emit(
-      'admin_show_leaderboard',
-      { batchId: batch.id, adminPassword },
-      (res) => {
-        if (!res?.ok) setError(res?.error || 'Could not end question.');
-      }
-    );
-  };
-
-  const handleEndQuiz = () => {
-    socketRef.current?.emit(
-      'admin_end_quiz',
-      { batchId: batch.id, adminPassword },
-      (res) => {
-        if (!res?.ok) setError(res?.error || 'Could not end quiz.');
-      }
-    );
-  };
-
-  const handleResetLobby = () => {
-    socketRef.current?.emit(
-      'admin_reset_lobby',
-      { batchId: batch.id, adminPassword },
-      (res) => {
-        if (!res?.ok) setError(res?.error || 'Could not reset stage.');
-      }
-    );
+    } catch (err) {
+      setError(err.message);
+    }
   };
 
   const copyJoinUrl = async () => {
@@ -395,7 +424,6 @@ export function ProjectorStage({ batch, adminPassword }) {
             </div>
           </div>
 
-          {/* Animated Glowing Orange-to-Amber Countdown Progress Bar */}
           <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-900 ring-1 ring-orange-500/20">
             <div
               className="h-full rounded-full bg-gradient-to-r from-orange-600 via-orange-500 to-amber-400 shadow-[0_0_16px_rgba(249,115,22,0.75)] transition-all duration-200"
@@ -505,7 +533,6 @@ export function ProjectorStage({ batch, adminPassword }) {
           </div>
 
           <div className="mx-auto grid max-w-3xl items-end gap-4 sm:grid-cols-3">
-            {/* 2nd Place */}
             <div className="order-2 rounded-2xl border border-zinc-400/30 bg-zinc-900/80 p-5 text-center backdrop-blur-md sm:order-1">
               <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-zinc-300/20 text-xl font-black text-zinc-200">
                 2
@@ -521,7 +548,6 @@ export function ProjectorStage({ batch, adminPassword }) {
               </p>
             </div>
 
-            {/* 1st Place */}
             <div className="order-1 rounded-3xl border border-orange-400/60 bg-gradient-to-b from-orange-500/25 to-zinc-950 p-6 text-center shadow-[0_0_35px_rgba(249,115,22,0.3)] sm:order-2 sm:-translate-y-4">
               <div className="mx-auto mb-2 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-400/25 text-2xl font-black text-amber-300">
                 <Trophy className="h-7 w-7" />
@@ -537,7 +563,6 @@ export function ProjectorStage({ batch, adminPassword }) {
               </p>
             </div>
 
-            {/* 3rd Place */}
             <div className="order-3 rounded-2xl border border-orange-500/30 bg-zinc-900/80 p-5 text-center backdrop-blur-md">
               <div className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-500/20 text-xl font-black text-orange-300">
                 3

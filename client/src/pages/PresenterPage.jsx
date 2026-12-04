@@ -18,7 +18,8 @@ import {
   Sparkles,
   BarChart3,
 } from 'lucide-react';
-import { apiRequest, createSocket } from '../lib/api';
+import { apiRequest } from '../lib/api';
+import { supabase } from '../lib/supabaseClient';
 import {
   playJoinChime,
   playCountdownTick,
@@ -48,15 +49,12 @@ export function PresenterPage() {
   const [pinInput, setPinInput] = useState('');
   const [authError, setAuthError] = useState('');
 
-  // Audio Mute State
   const [isMuted, setIsMuted] = useState(false);
   const isMutedRef = useRef(false);
   useEffect(() => {
     isMutedRef.current = isMuted;
   }, [isMuted]);
 
-  // Presenter Live Stage State
-  const socketRef = useRef(null);
   const [batchName, setBatchName] = useState('');
   const [roomCode, setRoomCode] = useState('');
   const [status, setStatus] = useState('lobby'); // 'lobby' | 'question' | 'reveal' | 'leaderboard' | 'ended'
@@ -84,6 +82,7 @@ export function PresenterPage() {
 
   const prevCountRef = useRef(0);
   const lastTickSecondRef = useRef(null);
+  const autoRevealScheduledRef = useRef(false);
 
   const verifyPassword = useCallback(
     async (pwd) => {
@@ -115,7 +114,6 @@ export function PresenterPage() {
     }
   }, [verifyPassword]);
 
-  // Dynamic Join URL + QR Generation (300x300 Lobby QR + 100x100 Q1 Corner QR)
   const joinUrl = useMemo(() => {
     const origin = window.location.origin;
     if (!batchId || !roomCode) return `${origin}/join`;
@@ -149,115 +147,114 @@ export function PresenterPage() {
     };
   }, [joinUrl]);
 
-  // WebSocket Lifecycle
-  useEffect(() => {
+  const fetchAdminState = useCallback(async () => {
     if (!isAuthorized || !batchId) return;
-
-    const socket = createSocket();
-    socketRef.current = socket;
-
-    const joinAsAdmin = () => {
-      socket.emit('admin_join', { batchId, adminPassword }, (res) => {
-        if (!res?.ok) {
-          setStageError(res?.error || 'Failed to connect presenter view.');
-          return;
-        }
-        setStageError('');
-        setBatchName(res.batchName || '');
-        setRoomCode(res.roomCode || '');
-        setStatus(res.status || 'lobby');
-        setQuestions(res.questions || []);
-        setCurrentQuestionIndex(res.currentQuestionIndex ?? -1);
-        setCurrentQuestion(res.currentQuestion || null);
-        setCorrectIndex(res.currentQuestion?.correctIndex ?? null);
-        setAnswerCounts(
-          res.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
-        );
-        const count = res.connectedCount || 0;
-        prevCountRef.current = count;
-        setConnectedCount(count);
-        setTotalPlayersSnapshot(count);
-        setConnectedPlayers(res.connectedPlayers || []);
-        setTop5(res.top5 || []);
-        if (res.finalLeaderboard?.length) {
-          setFinalData({
-            podium: res.finalLeaderboard.slice(0, 3),
-            leaderboard: res.finalLeaderboard,
-          });
-        }
+    try {
+      const res = await apiRequest(`/api/batches/${batchId}/admin-state`, {
+        method: 'POST',
+        adminPassword,
       });
-    };
-
-    socket.on('connect', joinAsAdmin);
-
-    socket.on('connected_count', ({ count, players }) => {
-      if (typeof count === 'number') {
-        if (count > prevCountRef.current) {
-          playJoinChime(isMutedRef.current);
-        }
-        prevCountRef.current = count;
-        setConnectedCount(count);
-        setTotalPlayersSnapshot((prev) => Math.max(prev, count));
-      }
-      if (Array.isArray(players)) {
-        setConnectedPlayers(players);
-      }
-    });
-
-    socket.on('admin_question_started', (q) => {
       setStageError('');
-      setStatus('question');
-      setCurrentQuestion(q);
-      setCurrentQuestionIndex(q.questionIndex);
-      setCorrectIndex(q.correctIndex);
-      setAnswerCounts(q.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
-      setTotalPlayersSnapshot(q.totalPlayers ?? prevCountRef.current);
-      setRemainingSeconds(q.timeLimit);
-      lastTickSecondRef.current = null;
-    });
-
-    socket.on('answer_progress', ({ answeredCount, totalPlayers, answeredCounts }) => {
-      if (answeredCounts) {
-        setAnswerCounts(answeredCounts);
-      } else if (typeof answeredCount === 'number') {
-        setAnswerCounts((prev) => ({ ...prev, total: answeredCount }));
+      setBatchName(res.batchName || '');
+      setRoomCode(res.roomCode || '');
+      setStatus(res.status || 'lobby');
+      setQuestions(res.questions || []);
+      setCurrentQuestionIndex(res.currentQuestionIndex ?? -1);
+      setCurrentQuestion(res.currentQuestion || null);
+      setCorrectIndex(res.currentQuestion?.correctIndex ?? null);
+      setAnswerCounts(
+        res.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+      );
+      setTop5(res.top5 || []);
+      if (res.finalLeaderboard?.length) {
+        setFinalData({
+          podium: res.finalLeaderboard.slice(0, 3),
+          leaderboard: res.finalLeaderboard,
+        });
       }
-      if (typeof totalPlayers === 'number') {
-        setTotalPlayersSnapshot(totalPlayers);
-      }
-    });
-
-    socket.on('question_revealed', (data) => {
-      setStatus('reveal');
-      setCorrectIndex(data.correctIndex);
-      setAnswerCounts(data.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 });
-      setTop5(data.top5 || []);
-      setRemainingSeconds(0);
-      playRevealTone(isMutedRef.current);
-    });
-
-    socket.on('leaderboard_shown', (data) => {
-      setStatus('leaderboard');
-      setTop5(data.top5 || []);
-      playLeaderboardChord(isMutedRef.current);
-    });
-
-    socket.on('quiz_ended', ({ podium, leaderboard }) => {
-      setStatus('ended');
-      setFinalData({ podium: podium || [], leaderboard: leaderboard || [] });
-      setRemainingSeconds(0);
-      playLeaderboardChord(isMutedRef.current);
-    });
-
-    socket.connect();
-    return () => {
-      socket.disconnect();
-    };
+    } catch (err) {
+      setStageError(err.message || 'Failed to connect presenter view.');
+    }
   }, [isAuthorized, batchId, adminPassword]);
 
-  // Countdown Timer + Final-5-Second Audio Ticks
+  // Supabase Realtime Channel (Presence + Broadcast)
+  useEffect(() => {
+    if (!isAuthorized || !batchId) return;
+    fetchAdminState();
+    if (!supabase) return;
+
+    const channel = supabase.channel(`quiz:${batchId}`, {
+      config: { broadcast: { self: false } },
+    });
+
+    channel
+      .on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState();
+        const players = Object.values(state)
+          .map((entries) => entries?.[0])
+          .filter(Boolean);
+        if (players.length > prevCountRef.current) {
+          playJoinChime(isMutedRef.current);
+        }
+        prevCountRef.current = players.length;
+        setConnectedCount(players.length);
+        setConnectedPlayers(players);
+        setTotalPlayersSnapshot((prev) => Math.max(prev, players.length));
+      })
+      .on('broadcast', { event: 'answer_progress' }, ({ payload }) => {
+        if (payload?.answerCounts) {
+          setAnswerCounts(payload.answerCounts);
+        } else if (typeof payload?.answeredCount === 'number') {
+          setAnswerCounts((prev) => ({ ...prev, total: payload.answeredCount }));
+        }
+      })
+      .on('broadcast', { event: 'question_revealed' }, ({ payload }) => {
+        setStatus('reveal');
+        setCorrectIndex(payload.correctIndex);
+        setAnswerCounts(
+          payload.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+        );
+        setTop5(payload.top5 || []);
+        setRemainingSeconds(0);
+        playRevealTone(isMutedRef.current);
+      })
+      .on('broadcast', { event: 'leaderboard_shown' }, ({ payload }) => {
+        setStatus('leaderboard');
+        setTop5(payload.top5 || []);
+        playLeaderboardChord(isMutedRef.current);
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [isAuthorized, batchId, fetchAdminState]);
+
+  const handleRevealAnswer = useCallback(async () => {
+    try {
+      const res = await apiRequest(`/api/batches/${batchId}/reveal-answer`, {
+        method: 'POST',
+        adminPassword,
+      });
+      if (res.alreadyRevealed) return;
+      setStatus('reveal');
+      setCorrectIndex(res.correctIndex);
+      setAnswerCounts(
+        res.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+      );
+      setTop5(res.top5 || []);
+      setRemainingSeconds(0);
+      playRevealTone(isMutedRef.current);
+    } catch (err) {
+      setStageError(err.message || 'Failed to reveal answer.');
+    }
+  }, [batchId, adminPassword]);
+
+  // Countdown Timer + Final-5-Second Audio Ticks + Expiry Auto-Reveal
   useEffect(() => {
     if (status !== 'question' || !currentQuestion) return;
+    autoRevealScheduledRef.current = false;
+
     const updateTimer = () => {
       const elapsed = (Date.now() - currentQuestion.questionStartTime) / 1000;
       const left = Math.max(0, Math.ceil(currentQuestion.timeLimit - elapsed));
@@ -267,60 +264,106 @@ export function PresenterPage() {
         lastTickSecondRef.current = left;
         playCountdownTick(left, isMutedRef.current);
       }
+
+      if (left <= 0 && !autoRevealScheduledRef.current) {
+        autoRevealScheduledRef.current = true;
+        handleRevealAnswer();
+      }
     };
     updateTimer();
     const interval = setInterval(updateTimer, 200);
     return () => clearInterval(interval);
-  }, [status, currentQuestion]);
+  }, [status, currentQuestion, handleRevealAnswer]);
 
-  // Presenter Actions
+  // Auto-End at 100% Answered (1-second visual buffer)
+  useEffect(() => {
+    if (status !== 'question') return;
+    if (
+      connectedCount > 0 &&
+      answerCounts.total >= connectedCount &&
+      !autoRevealScheduledRef.current
+    ) {
+      autoRevealScheduledRef.current = true;
+      const t = setTimeout(() => {
+        handleRevealAnswer();
+      }, 1000);
+      return () => clearTimeout(t);
+    }
+  }, [status, answerCounts.total, connectedCount, handleRevealAnswer]);
+
+  const handleEndQuiz = useCallback(async () => {
+    try {
+      const res = await apiRequest(`/api/batches/${batchId}/end-quiz`, {
+        method: 'POST',
+        adminPassword,
+      });
+      setStatus('ended');
+      setFinalData({
+        podium: res.podium || [],
+        leaderboard: res.leaderboard || [],
+      });
+      setRemainingSeconds(0);
+      playLeaderboardChord(isMutedRef.current);
+    } catch (err) {
+      setStageError(err.message || 'Failed to show podium.');
+    }
+  }, [batchId, adminPassword]);
+
   const handlePushQuestion = useCallback(
-    (explicitIndex) => {
+    async (explicitIndex) => {
       setStageError('');
-      socketRef.current?.emit(
-        'admin_push_question',
-        {
-          batchId,
-          questionIndex:
-            typeof explicitIndex === 'number' ? explicitIndex : undefined,
+      try {
+        const res = await apiRequest(`/api/batches/${batchId}/push-question`, {
+          method: 'POST',
+          body:
+            typeof explicitIndex === 'number'
+              ? { questionIndex: explicitIndex }
+              : {},
           adminPassword,
-        },
-        (res) => {
-          if (!res?.ok) setStageError(res?.error || 'Failed to push question.');
+        });
+        if (res.ended) {
+          setStatus('ended');
+          setFinalData({
+            podium: res.podium || [],
+            leaderboard: res.leaderboard || [],
+          });
+          playLeaderboardChord(isMutedRef.current);
+          return;
         }
-      );
+        const q = res.question;
+        autoRevealScheduledRef.current = false;
+        lastTickSecondRef.current = null;
+        setStatus('question');
+        setCurrentQuestion(q);
+        setCurrentQuestionIndex(q.questionIndex);
+        setCorrectIndex(q.correctIndex);
+        setAnswerCounts(
+          q.answerCounts || { 0: 0, 1: 0, 2: 0, 3: 0, total: 0 }
+        );
+        setTotalPlayersSnapshot(prevCountRef.current);
+        setRemainingSeconds(q.timeLimit);
+      } catch (err) {
+        setStageError(err.message || 'Failed to push question.');
+      }
     },
     [batchId, adminPassword]
   );
 
-  const handleRevealAnswer = useCallback(() => {
-    socketRef.current?.emit(
-      'admin_reveal_answer',
-      { batchId, adminPassword },
-      (res) => {
-        if (!res?.ok) setStageError(res?.error || 'Failed to reveal answer.');
-      }
-    );
-  }, [batchId, adminPassword]);
-
-  const handleShowLeaderboard = useCallback(() => {
-    socketRef.current?.emit(
-      'admin_show_leaderboard',
-      { batchId, adminPassword },
-      (res) => {
-        if (!res?.ok) setStageError(res?.error || 'Failed to show leaderboard.');
-      }
-    );
-  }, [batchId, adminPassword]);
-
-  const handleEndQuiz = useCallback(() => {
-    socketRef.current?.emit(
-      'admin_end_quiz',
-      { batchId, adminPassword },
-      (res) => {
-        if (!res?.ok) setStageError(res?.error || 'Failed to show podium.');
-      }
-    );
+  const handleShowLeaderboard = useCallback(async () => {
+    try {
+      const res = await apiRequest(
+        `/api/batches/${batchId}/show-leaderboard`,
+        {
+          method: 'POST',
+          adminPassword,
+        }
+      );
+      setStatus('leaderboard');
+      setTop5(res.top5 || []);
+      playLeaderboardChord(isMutedRef.current);
+    } catch (err) {
+      setStageError(err.message || 'Failed to show leaderboard.');
+    }
   }, [batchId, adminPassword]);
 
   const handleExportExcel = async () => {
@@ -560,10 +603,9 @@ export function PresenterPage() {
 
       {/* Main Auditorium Stage */}
       <main className="mx-auto my-4 flex w-full max-w-7xl flex-1 flex-col justify-center">
-        {/* STAGE A — LIVE LOBBY (BEFORE Q1) */}
+        {/* STAGE A — LIVE LOBBY */}
         {status === 'lobby' && (
           <div className="grid items-center gap-8 rounded-3xl border border-orange-500/30 bg-zinc-950/75 p-6 shadow-[0_0_40px_rgba(249,115,22,0.2)] backdrop-blur-md sm:p-10 lg:grid-cols-12">
-            {/* Left: Large 300x300 QR + Room Code */}
             <div className="flex flex-col items-center space-y-5 lg:col-span-5">
               <div
                 data-testid="presenter-lobby-qr"
@@ -595,7 +637,6 @@ export function PresenterPage() {
               </div>
             </div>
 
-            {/* Right: Pilots in Orbit Roster + Start Quiz Button */}
             <div className="flex h-full flex-col justify-between space-y-6 lg:col-span-7">
               <div className="space-y-3">
                 <span className="inline-flex items-center gap-2 rounded-full border border-orange-500/40 bg-orange-500/15 px-4 py-1.5 text-xs font-bold uppercase tracking-widest text-orange-300">
@@ -609,7 +650,6 @@ export function PresenterPage() {
                 </p>
               </div>
 
-              {/* Real-Time Scrolling Grid of Student Names */}
               <div className="h-56 overflow-y-auto rounded-2xl border border-orange-500/25 bg-zinc-900/60 p-4">
                 {connectedPlayers.length === 0 ? (
                   <div className="flex h-full items-center justify-center text-sm text-zinc-400">
@@ -619,7 +659,7 @@ export function PresenterPage() {
                   <div className="flex flex-wrap gap-2.5">
                     {connectedPlayers.map((p) => (
                       <span
-                        key={p.id}
+                        key={p.id || p.name}
                         className="inline-flex items-center gap-2 rounded-xl border border-orange-500/35 bg-zinc-950/90 px-3.5 py-2 text-sm font-bold text-white shadow-[0_0_12px_rgba(249,115,22,0.15)]"
                       >
                         <span className="h-2 w-2 rounded-full bg-orange-400" />
@@ -650,7 +690,6 @@ export function PresenterPage() {
         {/* STAGE B — ACTIVE QUESTION + Q1 CORNER QR FALLBACK */}
         {status === 'question' && currentQuestion && (
           <div className="relative space-y-6 rounded-3xl border border-orange-500/30 bg-zinc-950/75 p-6 shadow-[0_0_40px_rgba(249,115,22,0.2)] backdrop-blur-md sm:p-10">
-            {/* Q1 Corner QR Fallback (ONLY during Question 1: currentQuestionIndex === 0) */}
             {currentQuestionIndex === 0 && miniQrDataUrl && (
               <div
                 data-testid="q1-corner-qr"
@@ -709,7 +748,6 @@ export function PresenterPage() {
               </div>
             </div>
 
-            {/* Glowing Orange Countdown Bar */}
             <div className="h-3.5 w-full overflow-hidden rounded-full bg-zinc-900 ring-1 ring-orange-500/25">
               <div
                 className="h-full rounded-full bg-gradient-to-r from-orange-600 via-orange-500 to-amber-400 shadow-[0_0_18px_rgba(249,115,22,0.8)] transition-all duration-200"
@@ -761,7 +799,6 @@ export function PresenterPage() {
               </button>
             </div>
 
-            {/* Highlighted Option Cards */}
             <div className="grid gap-3.5 sm:grid-cols-2">
               {currentQuestion.options.map((opt, idx) => {
                 const isCorrect = idx === correctIndex;
@@ -794,7 +831,6 @@ export function PresenterPage() {
               })}
             </div>
 
-            {/* A/B/C/D Distribution Bar Chart */}
             <div
               data-testid="distribution-chart"
               className="space-y-4 rounded-2xl border border-orange-500/25 bg-zinc-900/70 p-5"
@@ -913,9 +949,7 @@ export function PresenterPage() {
               </button>
             </div>
 
-            {/* Animated Top 3 Cosmic Podium */}
             <div className="mx-auto grid max-w-4xl items-end gap-5 pt-4 sm:grid-cols-3">
-              {/* 2nd Place */}
               <div className="order-2 rounded-2xl border border-zinc-400/40 bg-zinc-900/85 p-6 text-center shadow-[0_0_25px_rgba(161,161,170,0.15)] sm:order-1">
                 <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-zinc-300/20 text-2xl font-black text-zinc-200">
                   2
@@ -931,7 +965,6 @@ export function PresenterPage() {
                 </p>
               </div>
 
-              {/* 1st Place */}
               <div className="order-1 rounded-3xl border border-amber-400/70 bg-gradient-to-b from-orange-500/30 via-amber-500/15 to-zinc-950 p-7 text-center shadow-[0_0_50px_rgba(249,115,22,0.45)] sm:order-2 sm:-translate-y-5">
                 <div className="mx-auto mb-3 flex h-16 w-16 animate-bounce items-center justify-center rounded-2xl bg-amber-400/25 text-amber-300 shadow-[0_0_25px_rgba(251,191,36,0.45)]">
                   <Trophy className="h-9 w-9" />
@@ -947,7 +980,6 @@ export function PresenterPage() {
                 </p>
               </div>
 
-              {/* 3rd Place */}
               <div className="order-3 rounded-2xl border border-orange-500/40 bg-zinc-900/85 p-6 text-center shadow-[0_0_25px_rgba(249,115,22,0.2)]">
                 <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-orange-500/20 text-2xl font-black text-orange-300">
                   3
